@@ -1,0 +1,133 @@
+name: Build Kingdoms AI Bridge
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Takes the mutually compatible Loom / Gradle / Yarn / Loader / Fabric API set from Fabric's OFFICIAL example mod
+      # for this Minecraft version, verifies every value against the official metadata, and falls back to the pins in
+      # gradle.properties only if the template is unreachable. Nothing is guessed. Fails with a precise message otherwise.
+      - name: Resolve and verify dependency versions (official sources)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/resolve-versions.py 2>&1 | tee versions-log.txt
+
+      - name: Read resolved Gradle version
+        id: gv
+        shell: bash
+        run: echo "v=$(grep '^gradle_version=' gradle.properties | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle (resolved version)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gv.outputs.v }}
+
+      - name: Show toolchain
+        shell: bash
+        run: |
+          java -version
+          gradle --version
+
+      # Informational: compiles the sources against stand-ins and runs the logic tests. A failure here never blocks the JAR.
+      - name: Logic tests (informational)
+        continue-on-error: true
+        shell: bash
+        run: sh test-harness/run.sh 2>&1 | tee test-report.txt
+
+      - name: Build with Gradle
+        shell: bash
+        run: gradle build --stacktrace --console=plain 2>&1 | tee build-log.txt
+
+      - name: Verify the built JAR is a real remapped Fabric mod
+        shell: bash
+        run: |
+          JAR=$(ls build/libs/*.jar | grep -v -e '-sources.jar' -e '-dev.jar' | head -n 1)
+          test -n "$JAR" || { echo "No mod JAR found in build/libs"; exit 1; }
+          unzip -l "$JAR" | tee jar-contents.txt
+          unzip -p "$JAR" fabric.mod.json > fabric.mod.json.out
+          if grep -q '\${' fabric.mod.json.out; then echo "Unexpanded placeholders in fabric.mod.json"; exit 1; fi
+          grep -q 'dev/kingdomsai/bridge/KingdomsAiBridge.class' jar-contents.txt || { echo "Main class missing from JAR"; exit 1; }
+          unzip -p "$JAR" dev/kingdomsai/bridge/integration/McCompat.class > McCompat.class.bin
+          grep -qa 'class_' McCompat.class.bin || { echo "Classes are not remapped to intermediary names"; exit 1; }
+          {
+            echo "### Build succeeded"
+            echo "- JAR: \`$(basename "$JAR")\` ($(stat -c%s "$JAR") bytes)"
+            echo "- SHA-256: \`$(sha256sum "$JAR" | cut -d' ' -f1)\`"
+            echo "- fabric.mod.json: \`$(python3 -c "import json;d=json.load(open('fabric.mod.json.out'));print(d['id'],d['version'],d['depends'])")\`"
+            echo "- Logic tests: $(tail -n 1 test-report.txt 2>/dev/null || echo 'not available')"
+            echo "- NOT yet verified: behaviour inside Minecraft with Unstable Kingdoms and VexBot."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compiled mod JAR
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kingdoms-AI-Bridge-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-dev.jar
+          if-no-files-found: error
+
+      - name: Summarise failure
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Build failed - key lines (copy this to get it fixed)"
+            echo '```'
+            for f in versions-log.txt build-log.txt; do
+              grep -n -E "error:|FAIL|FAILED|What went wrong|Could not|cannot find symbol|BUILD FAILED|Version resolution" "$f" 2>/dev/null | head -n 60 || true
+            done
+            echo '```'
+            echo "Full logs are in the artifact **build-logs-and-reports**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build logs and Gradle reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-and-reports
+          path: |
+            versions-log.txt
+            build-log.txt
+            test-report.txt
+            jar-contents.txt
+            build/reports/
+            build/test-results/
+            hs_err_pid*.log
+          if-no-files-found: ignore
+
+      - name: Upload the exact build configuration that was used
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resolved-build-config
+          path: |
+            gradle.properties
+            build.gradle
+            gradle/wrapper/gradle-wrapper.properties
+          if-no-files-found: ignore
